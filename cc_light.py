@@ -17,6 +17,8 @@ import os
 import re
 import json
 import time
+from pathlib import Path
+import antigravity_status
 from codex_wait import update_rollout as _update_codex_wait, permission_state as _codex_permission_state
 from widget_art import WIDTH, HEIGHT, memory_display, render_widget
 from datetime import datetime
@@ -54,15 +56,20 @@ DSH_SCAN_INTERVAL = 2
 DSH_ACTIVE_WINDOW = 3600    # 空闲会话 1h 未更新后不再展示(忙碌中的会话不受限)
 DSH_ARCHIVED_FILE = os.path.join(DATA_DIR, "dsh-archived.json")
 _DSH_CACHE = {"checked": 0, "sessions": {}}
+ANTIGRAVITY_SESSIONS_DIR = Path(DATA_DIR) / "antigravity-sessions"
+AGY_HEADLESS_SCAN_INTERVAL = 1
+_AGY_HEADLESS_CACHE = {"checked": float("-inf"), "jobs": {}}
 DEFAULT_CONFIG = {"yellow_timeout": 30, "timeout_fallback": True,   # 默认 30 秒(PostToolUse 心跳刷 ts,中断/卡住 30s 降绿)
                   "monitor_claude": True, "monitor_codex": True, "monitor_dsh": True,
+                  "monitor_antigravity": True,
                   "show_memory": True}   # 监测范围及内存显示(右键可勾选)
 ERROR_LOG = os.path.join(DATA_DIR, "error.log")          # 异常日志(右键「错误日志」查看,复制丢给排查)
 MAX_ERROR_LOG = 200   # 异常日志保留最近 N 条(超 500KB 自动截断)
 ORDER_FILE = os.path.join(DATA_DIR, "order.json")   # 用户拖拽排序的会话顺序 [sid,...]
 # ProjectManager 后台任务:点击时不自动开浏览器,只在灯窗口提示用户自行去管理页查看
 MANAGER_URL = "http://192.168.1.165:3667/#/work/tapd"
-MANAGER_FOCUS_FILE = r"C:\Users\zhongce-pm\Desktop\newWork\ProjectManager\data\tapd_sync\focus.json"
+MANAGER_ROOT = os.path.join(os.path.expanduser("~"), "Desktop", "newWork", "ProjectManager")
+MANAGER_FOCUS_FILE = os.path.join(MANAGER_ROOT, "data", "tapd_sync", "focus.json")
 
 # ---- 自愈:坚果云覆盖 settings.json 冲掉 hook 时,灯窗口定期重注入 ----
 MARKER = "cc-light/"   # hook 命令路径里都含这个,用于识别/清理 cc-light entry
@@ -892,6 +899,11 @@ def _codex_session_owners(processes):
 
 def _codex_process_context(pid):
     """Read the command line and cwd to locate a daemon thread's terminal client."""
+    return _windows_process_context(pid)
+
+
+def _windows_process_context(pid):
+    """Read the arguments and working directory of a local Windows process."""
     out = {}
     try:
         import ctypes
@@ -1218,16 +1230,23 @@ def _dsh_process_starts():
     caller only needs the app's lifetime, so all of them count.  An empty dict
     means the desktop app is not running (checkpoints on disk are then stale).
     """
+    return _image_process_starts(DSH_IMAGE)
+
+
+def _image_process_starts(image_name, pids=None):
+    """Get creation times for live Windows processes with the given image name."""
     out = {}
     try:
         import ctypes
         from ctypes import wintypes
         kernel = ctypes.windll.kernel32
         psapi = ctypes.windll.psapi
-        pids = (wintypes.DWORD * 4096)()
-        used = wintypes.DWORD()
-        if not psapi.EnumProcesses(ctypes.byref(pids), ctypes.sizeof(pids), ctypes.byref(used)):
-            return out
+        if pids is None:
+            buffer = (wintypes.DWORD * 4096)()
+            used = wintypes.DWORD()
+            if not psapi.EnumProcesses(ctypes.byref(buffer), ctypes.sizeof(buffer), ctypes.byref(used)):
+                return out
+            pids = buffer[:used.value // ctypes.sizeof(wintypes.DWORD)]
         kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel.OpenProcess.restype = wintypes.HANDLE
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -1235,7 +1254,7 @@ def _dsh_process_starts():
                                                       wintypes.LPWSTR,
                                                       ctypes.POINTER(wintypes.DWORD)]
         kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-        for pid in pids[:used.value // ctypes.sizeof(wintypes.DWORD)]:
+        for pid in pids:
             if not pid:
                 continue
             handle = kernel.OpenProcess(0x1000, False, pid)
@@ -1246,11 +1265,12 @@ def _dsh_process_starts():
                 length = wintypes.DWORD(len(image))
                 if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
                     continue
-                if os.path.basename(image.value).lower() != DSH_IMAGE:
+                if os.path.basename(image.value).lower() != image_name:
                     continue
                 created, exited, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
                 if kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
-                                          ctypes.byref(kernel_time), ctypes.byref(user_time)):
+                                          ctypes.byref(kernel_time), ctypes.byref(user_time)) and not (
+                                              exited.dwHighDateTime or exited.dwLowDateTime):
                     ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
                     out[int(pid)] = ticks / 10_000_000 - 11_644_473_600
             finally:
@@ -1258,6 +1278,92 @@ def _dsh_process_starts():
     except Exception:
         pass
     return out
+
+
+def _antigravity_process_starts(pids=None):
+    return _image_process_starts("agy.exe", pids)
+
+
+def _windows_command_args(command):
+    if not command or os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    free = ctypes.windll.kernel32.LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    count = ctypes.c_int()
+    args = parse(command, ctypes.byref(count))
+    if not args:
+        return []
+    try:
+        return args[:count.value]
+    finally:
+        free(args)
+
+
+def _is_projectmanager_agy_parent(pid):
+    chain = _ancestor_pids(pid, max_depth=2)
+    if len(chain) < 2:
+        return False
+    parent = _windows_process_context(chain[1])
+    scripts = {"agent-server.js": ("sever", "agent-server.js"),
+               "tapdantigravityrunner.js": ("sever", "scripts", "tapdAntigravityRunner.js")}
+    args = _windows_command_args(parent.get("command"))
+    for arg in args[1:]:
+        relative = scripts.get(os.path.basename(arg).lower())
+        if relative:
+            actual = os.path.join(parent.get("cwd", ""), arg)
+            expected = os.path.join(MANAGER_ROOT, *relative)
+            if os.path.normcase(os.path.realpath(actual)) == os.path.normcase(os.path.realpath(expected)):
+                return True
+    return False
+
+
+def _scan_antigravity_headless(now):
+    if now - _AGY_HEADLESS_CACHE["checked"] >= AGY_HEADLESS_SCAN_INTERVAL:
+        jobs = {}
+        for pid, started in _antigravity_process_starts().items():
+            context = _windows_process_context(pid)
+            mode = antigravity_status.headless_mode(_windows_command_args(context.get("command")))
+            if not mode:
+                continue
+            manager = _is_projectmanager_agy_parent(pid)
+            # An arbitrary streamed CLI can wait between prompts. ProjectManager
+            # sends one prompt and closes stdin, so its lifetime tracks the task.
+            if mode == "stream" and not manager:
+                continue
+            sid, job = antigravity_status.headless_session(pid, started, context.get("cwd", ""), manager)
+            jobs[sid] = job
+        _AGY_HEADLESS_CACHE.update(checked=now, jobs=jobs)
+    return _AGY_HEADLESS_CACHE["jobs"]
+
+
+def scan_antigravity_sessions(now):
+    jobs = _scan_antigravity_headless(now)
+    headless_pids = {job["termpid"] for job in jobs.values()}
+    sessions = {sid: row for sid, row in antigravity_status.scan(
+        ANTIGRAVITY_SESSIONS_DIR, _antigravity_process_starts).items()
+        if row.get("termpid") not in headless_pids}
+    sessions.update(antigravity_status.visible_headless_sessions(ANTIGRAVITY_SESSIONS_DIR, jobs))
+    return sessions
+
+
+def _record_antigravity_status():
+    # Status-line stdout becomes visible in the CLI. This command only updates the indicator.
+    try:
+        payload = json.load(sys.stdin.buffer)
+        owners = _antigravity_process_starts(_ancestor_pids(os.getpid()))
+        if owners:
+            pid, started = next(iter(owners.items()))
+            antigravity_status.record(ANTIGRAVITY_SESSIONS_DIR, payload, pid, started)
+    except (OSError, ValueError, TypeError):
+        pass
+    return 0
 
 
 def _dsh_row(rows, key):
@@ -1478,13 +1584,15 @@ def read_sessions(now=None):
         out.update(scan_codex_sessions(now))
     if _config.get("monitor_dsh", True):
         out.update(scan_dsh_sessions(now))
+    if _config.get("monitor_antigravity", True):
+        out.update(scan_antigravity_sessions(now))
     return out
 
 
 def effective_state(d, now=None):
     """单会话有效状态(按 config 应用超时降级)"""
     s = d.get("state", "gray")
-    if (s == "yellow" and d.get("provider") not in ("codex", "dsh")
+    if (s == "yellow" and d.get("provider") not in ("codex", "dsh", "antigravity")
             and _config["timeout_fallback"]
             and (now if now is not None else time.time()) - d.get("ts", 0) > _config["yellow_timeout"]):
         s = "green"
@@ -1512,6 +1620,8 @@ def hide_session(sid, session):
         archive_dsh_session(sid)
         _DSH_CACHE["checked"] = 0
         _DSH_CACHE["sessions"].pop(sid, None)
+    elif provider == "antigravity":
+        antigravity_status.hide(ANTIGRAVITY_SESSIONS_DIR, sid, session)
     else:
         archive_session(sid, user_hidden=True)
 
@@ -1747,6 +1857,8 @@ def cli():
     a = sys.argv[1:]
     if not a:
         return run_gui()
+    if a[0] == antigravity_status.STATUS_ARGUMENT:
+        return _record_antigravity_status()
     if a[0] == "--diag":
         return diag_jump()
     if a[0] == "--state":
@@ -2610,12 +2722,22 @@ def jump_codex_session(pid, name, title=None):
         # choosing the first enumeration result recreates the third-to-second
         # jump.
         target = find_window_by_pid(pid, unique=True) if pid else None
-    if not target:
+    return _focus_terminal_session(target, pid)
+
+
+def _focus_terminal_session(target, pid):
+    if not target or not focus_window(target):
         return False
-    focused = focus_window(target)
     if _is_trae_wnd(target):
-        return bool(focused and focus_trae_terminal(target, pid))
-    return bool(focused)
+        return bool(focus_trae_terminal(target, pid))
+    return True
+
+
+def jump_antigravity_session(pid):
+    if not pid or pid not in _antigravity_process_starts([pid]):
+        return False
+    target = _terminal_window_for_pid(pid) or find_window_by_pid(pid, unique=True)
+    return _focus_terminal_session(target, pid)
 
 
 def resolve_hwnd(hwnd, name):
@@ -3123,6 +3245,16 @@ def _run_gui():
                         log_error(None, "DeepSeek 跳转失败: sid=%s name=%r"
                                   % (sid[:8], _nm))
                     break
+                if sessions.get(sid, {}).get("provider") == "antigravity":
+                    _agy = sessions[sid]
+                    if _agy.get("manager"):
+                        show_notice("「%s」由 ProjectManager 在后台运行\n请在 ProjectManager 查看任务" % _nm)
+                    elif _agy.get("headless"):
+                        show_notice("「%s」正在以无头模式运行" % _nm)
+                    elif not jump_antigravity_session(_t):
+                        log_error(None, "Antigravity CLI 跳转失败: pid=%s name=%r" % (_t, _nm))
+                        show_notice("找不到「%s」的终端窗口（可能已关闭）" % _nm)
+                    break
                 # 后台会话没有终端窗口可跳。PM 任务(CC_LIGHT_BG / agent-server spawn)提示去
                 # 管理页;CC daemon 的后台会话不是 PM 任务,提示去 Claude Code 里查看。
                 _bk = background_kind(sessions.get(sid, {}))
@@ -3220,6 +3352,10 @@ def _run_gui():
                 name = "Codex · " + name
             elif d.get("provider") == "dsh":
                 name = "DeepSeek · " + name
+            elif d.get("provider") == "antigravity":
+                name = "Antigravity CLI · " + name
+                if d.get("headless"):
+                    name += " ·后台"
             elif background_kind(d) == "cc":
                 # CC daemon 后台会话没有终端窗口,与同项目的终端会话同名 —— 加标记区分,
                 # 否则明细里看起来就是「多出一个一模一样的项目」。
@@ -3236,9 +3372,10 @@ def _run_gui():
             tk.Label(row, text=" " + word, fg=color, bg=BG, font=_detail_fonts["word"]).pack(side="left")
             tk.Label(row, text="  " + name, fg="#dddddd", bg=BG, font=_detail_fonts["name"]).pack(side="left")
             _title = (get_codex_title(sid) if d.get("provider") == "codex"
-                      else (d.get("title") or "") if d.get("provider") == "dsh"
+                      else (d.get("title") or "") if d.get("provider") in ("dsh", "antigravity")
                       else get_session_title(sid, d.get("jsonl")))   # 任务标签
-            _label = _title or ("#" + sid[:4] if multi else "")  # 无标题:多会话用 sid 区分,单会话省略
+            _short_id = str(termpid) if d.get("provider") == "antigravity" else sid[:4]
+            _label = _title or ("#" + _short_id if multi else "")  # 无标题:多会话显示区分标记
             if _label:
                 _disp = (_title[:20] + "…") if (len(_title) > 20) else _label   # 超 20 字截断,悬浮看全
                 _tlbl = tk.Label(row, text="  " + _disp, fg="#8590a0", bg=BG, font=_detail_fonts["small"])
@@ -3321,7 +3458,7 @@ def _run_gui():
         thr = _config["yellow_timeout"]
         now = time.time()
         for sid, d in list(read_sessions().items()):
-            if d.get("provider") in ("codex", "dsh"):
+            if d.get("provider") in ("codex", "dsh", "antigravity"):
                 continue
             if d.get("scanned"):
                 j = d.get("jsonl")
@@ -3453,6 +3590,7 @@ def _run_gui():
         "claude": tk.IntVar(value=1 if _config.get("monitor_claude", True) else 0),
         "codex": tk.IntVar(value=1 if _config.get("monitor_codex", True) else 0),
         "dsh": tk.IntVar(value=1 if _config.get("monitor_dsh", True) else 0),
+        "antigravity": tk.IntVar(value=1 if _config.get("monitor_antigravity", True) else 0),
     }
 
     def on_toggle_monitor(key):
@@ -3461,7 +3599,8 @@ def _run_gui():
         update_lights(read_sessions())
 
     monitor_menu = tk.Menu(root, tearoff=0)
-    for key, label in (("claude", "Claude Code"), ("codex", "Codex"), ("dsh", "DeepSeek Harness")):
+    for key, label in (("claude", "Claude Code"), ("codex", "Codex"), ("dsh", "DeepSeek Harness"),
+                       ("antigravity", "Antigravity CLI")):
         monitor_menu.add_checkbutton(label=label, variable=monitor_vars[key],
                                      command=lambda k=key: on_toggle_monitor(k))
 

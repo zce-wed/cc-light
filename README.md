@@ -1,12 +1,16 @@
-# cc-light — Claude Code / Codex / DeepSeek Harness 桌面悬浮交通灯
+# cc-light — Claude Code / Codex / DeepSeek Harness / Antigravity CLI 桌面悬浮交通灯
 
-一个悬浮在桌面最顶层的小交通灯,实时反映 Claude Code、Codex 和 DeepSeek Harness 会话的复合状态。多窗口按优先级聚合(任一红 > 任一黄 > 任一绿 > 灰),一眼知道「现在最该去哪个窗口」;灯下方一排小点展示每个窗口的状态。
+一个悬浮在桌面最顶层的小交通灯,实时反映 Claude Code、Codex、DeepSeek Harness 和 Antigravity CLI 会话的复合状态。多窗口按优先级聚合(任一红 > 任一黄 > 任一绿 > 灰),一眼知道「现在最该去哪个窗口」;灯下方一排小点展示每个窗口的状态。
 
 Codex 的运行、完成和提问状态无需安装 hook:灯窗口每 3 秒读取 `~/.codex/sessions` 的回合事件,通过 `thread-writer-locks` 文件的实际持有进程识别活跃会话,支持继续旧会话和共享后台服务。`task_started` 显示黄灯,`task_complete` / `turn_aborted` 显示绿灯;会话锁释放后从灯中移除,历史遗留锁文件不会被当成活跃会话。右键删除后保持隐藏,只有再次发送用户消息才恢复显示;后台开始新回合、工具回调、完成通知或重启不会恢复;恢复后完成的会话保留绿灯。隐藏状态跨交通灯重启保留,旧版隐藏记录升级后仍保持隐藏,直到再次发送用户消息。旧版 Codex 没有会话锁时按终端进程启动时间匹配。明细中以 `Codex · 项目名` 区分来源。桌面版的 `request_user_input` / `request_user_input_async` 提问显示红灯,异步提问的 `{accepted:true}` 不算回答;用户回复后恢复黄灯,完成/中断后变绿。普通回复里的问句不做文本猜测。
 
 Codex 权限确认通过只记录状态的 `PermissionRequest` / `PostToolUse` hook 接入,并只读查询本地 `logs_2.sqlite` 中实际的审批提交,确认后无需等长命令结束就能恢复黄灯。多个权限请求全部处理后才退出红灯。运行 `python install-codex-hooks.py install`,然后在 Codex CLI 的 `/hooks` 中审阅并信任两条 `cc-light Codex indicator` hook;未信任前权限红灯尚不生效。其他 hook 保留并自动备份,不修改信任配置或审批决策。运行 `python install-codex-hooks.py uninstall` 可移除。安装后在新回合验证,如桌面版未重新加载配置则重启桌面版。
 
 DeepSeek Harness 同样无需 hook:灯窗口每 2 秒读取桌面版实时写入的投影缓存 `~/.dsh/storages/session_projcache/sessions/<id>.json`,turn/step 未结束显示黄灯,空闲显示绿灯,`ask_user_question` 等待回答显示红灯。只展示本次应用启动后动过的会话,应用退出后自动消失;空闲会话 1 小时无更新后隐去,运行中的会话不受此限。明细中以 `DeepSeek · 项目名` 区分来源。权限审批只推送到渲染进程(落盘的 `approval/asked` 在压缩会话日志里),因此等待审批时仍显示黄灯,不触发红灯。点击聚焦 DeepSeek Harness 窗口;它是单实例桌面应用,无法从外部切换具体会话 tab。
+
+Antigravity CLI (`agy`) 的交互式会话通过官方自定义状态栏报告状态。工具确认和等待审阅显示红灯,模型运行、工具执行或后台任务运行显示黄灯,空闲显示绿灯。明细中以 `Antigravity CLI · 项目名` 显示当前会话,点击定位其终端窗口,退出 `agy` 后移除。Windows Terminal 中多个标签共享同一窗口时,点击聚焦窗口。[Antigravity CLI 状态栏文档](https://antigravity.google/docs/cli/statusline/)
+
+ProjectManager 发起的 Antigravity CLI 单次后台任务和 `agy --print` 无需安装状态栏。交通灯识别运行中的进程并显示黄灯,明细标记 `·后台`,进程退出后自动移除。点击 ProjectManager 的任务时,灯窗口提示回 ProjectManager 查看。[Antigravity CLI 无头模式文档](https://antigravity.google/docs/cli/headless/)
 
 纯 Python(tkinter 灯窗口)+ Node.js(hook),零第三方依赖。
 
@@ -27,7 +31,7 @@ DeepSeek Harness 同样无需 hook:灯窗口每 2 秒读取桌面版实时写入
 >
 > 表中的「触发事件」只适用于 Claude Code。Codex 按 `task_started` / `task_complete` 等回合事件判色;DeepSeek Harness 按投影缓存里的 `turnBoundary` / `sessionStats.openStep` 判黄、`userQuestions.active` 判红。
 
-删除规则适用于 Claude Code、Codex 和 DeepSeek Harness:右键删除后持续隐藏,再次向该会话发消息才恢复;交通灯重启和后台状态变化不会恢复。
+删除规则适用于四类会话。右键删除后持续隐藏,再次向该会话发消息才恢复。Antigravity CLI 交互式会话通过本地会话记录中的显式用户消息判断是否恢复。隐藏 Antigravity CLI 后台任务只影响这次运行。
 
 Codex 的内部 `Guardian review` 审批复核会话不显示在列表中:按 `thread_source=guardian_review` 或 `source.subagent.other=guardian` 过滤,系统自动发送的复核消息不会使其重新出现;同名的普通聊天不受影响。
 
@@ -61,6 +65,15 @@ python install-hooks.py status
 
 ⚠️ **新开窗口立即生效**;老窗口需重启才会加载新配置。改 hook 后**也要重启交通灯**(右键→重启),灯窗口才用新代码并开启自愈。运行数据(sessions/config/pos)在 `%APPDATA%\cc-light\`,不再在 `~/.claude` 下。
 
+### 接入 Antigravity CLI
+
+```powershell
+python antigravity_status.py install
+python antigravity_status.py status
+```
+
+安装后重新打开 `agy`。安装器将 cc-light 写入 `~/.gemini/antigravity-cli/settings.json`,保留内置状态栏和其他设置,已有自定义命令时提示配置冲突。状态更新只在本地写入会话标识、灯色、进程号、项目名、标题和会话记录路径。运行 `python antigravity_status.py uninstall` 可移除 cc-light 的状态栏配置。
+
 启动时会检查保存位置是否仍在已连接显示器上,屏幕断开或分辨率变化后自动移回可见区域。Windows 下重复启动只保留一个交通灯实例。
 
 ## 鼠标操作
@@ -75,7 +88,7 @@ python install-hooks.py status
 
 - **超时兜底**:开关。开启时 yellow 超过阈值自动算 green(兜底 Stop 丢失 / 用户中断不触发 Stop)。
 - **超时时间**:60 / 120 / 180 / 300 / 600 秒单选。
-- **监测范围**:Claude Code / Codex / DeepSeek Harness 分别勾选。取消勾选某类后,它的会话不再计入灯色和圆点(比如不想被 Codex 会话干扰时关掉 Codex);重新勾选即恢复。
+- **监测范围**:Claude Code / Codex / DeepSeek Harness / Antigravity CLI 分别勾选。勾选后,该来源的会话计入灯色和圆点。
 
 ## 文件清单
 
@@ -84,6 +97,7 @@ python install-hooks.py status
 | `cc_light.py` | 灯窗口(GUI,小尺寸圆角悬浮)+ CLI;扫描 sessions 聚合 |
 | `hook.js` | hook 处理器(node,读 stdin 写 session)。**用 node 不用 pythonw**(pythonw 在 Windows 接 stdin 偶发失败) |
 | `install-hooks.py` | 幂等注入 / 卸载 hook(装 settings.json,清理历史 managed 残留) |
+| `antigravity_status.py` | 安装和移除 Antigravity CLI 状态栏集成,读取会话状态 |
 | `start-light.vbs` | 静默启动器(**纯 ASCII**,见下方坑) |
 
 ## 开机自启(可选)
