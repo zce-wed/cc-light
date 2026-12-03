@@ -12,6 +12,8 @@ cc-light —— Claude Code 桌面悬浮交通灯(多会话优先级聚合)
 
 聚合:任一 red > 任一 yellow > 任一 green > gray
 """
+import ctypes
+from ctypes import wintypes
 import sys
 import os
 import re
@@ -84,6 +86,28 @@ SELF_INJECT = {   # 与 install-hooks.py 的 INJECT 保持一致
     "SessionEnd": ("end", "*"),
 }
 _config = dict(DEFAULT_CONFIG)
+
+
+# ctypes.POINTER caches its argument type for the lifetime of the process.
+class _IoStatusBlock(ctypes.Structure):
+    _fields_ = [("status", ctypes.c_void_p), ("information", ctypes.c_size_t)]
+
+
+class _FileProcessIds(ctypes.Structure):
+    _fields_ = [("count", wintypes.ULONG), ("pids", ctypes.c_size_t * 256)]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64)]
 
 
 def load_config():
@@ -388,12 +412,7 @@ def _claude_procs():
             _fields_ = [("r1", ctypes.c_void_p), ("peb", ctypes.c_void_p),
                         ("r2", ctypes.c_void_p * 2), ("pid", ctypes.c_void_p), ("r3", ctypes.c_void_p)]
 
-        class FILETIME(ctypes.Structure):
-            _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
-
-        k.GetProcessTimes.argtypes = [wintypes.HANDLE, ctypes.POINTER(FILETIME),
-                                      ctypes.POINTER(FILETIME), ctypes.POINTER(FILETIME),
-                                      ctypes.POINTER(FILETIME)]
+        k.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
         k.GetProcessTimes.restype = wintypes.BOOL
 
         def _read_unicode(h, addr):
@@ -447,10 +466,10 @@ def _claude_procs():
                 cmdline = _read_unicode(h2, pp.value + 0x70)
                 start = 0.0
                 try:
-                    ctime, etime, ktime, utime = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                    ctime, etime, ktime, utime = (wintypes.FILETIME() for _ in range(4))
                     if k.GetProcessTimes(h2, ctypes.byref(ctime), ctypes.byref(etime),
                                          ctypes.byref(ktime), ctypes.byref(utime)):
-                        start = ((ctime.hi << 32) | ctime.lo) / 1e7 - 11644473600.0
+                        start = ((ctime.dwHighDateTime << 32) | ctime.dwLowDateTime) / 1e7 - 11644473600.0
                 except Exception:
                     pass
                 info = _parse_claude_cmdline(cmdline)
@@ -852,8 +871,6 @@ def _codex_session_owners(processes):
     An empty dict means ownership was checked and no live writers were found.
     """
     try:
-        import ctypes
-        from ctypes import wintypes
         files = os.listdir(CODEX_LOCKS_DIR)
         kernel = ctypes.windll.kernel32
         ntdll = ctypes.windll.ntdll
@@ -863,14 +880,8 @@ def _codex_session_owners(processes):
         kernel.CreateFileW.restype = wintypes.HANDLE
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
 
-        class IO_STATUS_BLOCK(ctypes.Structure):
-            _fields_ = [("status", ctypes.c_void_p), ("information", ctypes.c_size_t)]
-
-        class FILE_PROCESS_IDS(ctypes.Structure):
-            _fields_ = [("count", wintypes.ULONG), ("pids", ctypes.c_size_t * 256)]
-
         ntdll.NtQueryInformationFile.argtypes = [wintypes.HANDLE,
-            ctypes.POINTER(IO_STATUS_BLOCK), ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG]
+            ctypes.POINTER(_IoStatusBlock), ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG]
         out = {}
         for filename in files:
             if filename.startswith(".") or not filename.endswith(".lock"):
@@ -880,7 +891,7 @@ def _codex_session_owners(processes):
             if handle == ctypes.c_void_p(-1).value:
                 continue
             try:
-                status, ids = IO_STATUS_BLOCK(), FILE_PROCESS_IDS()
+                status, ids = _IoStatusBlock(), _FileProcessIds()
                 # FileProcessIdsUsingFileInformation is a read-only handle-owner query.
                 if ntdll.NtQueryInformationFile(handle, ctypes.byref(status),
                         ctypes.byref(ids), ctypes.sizeof(ids), 47):
@@ -2078,18 +2089,14 @@ def work_area():
 def monitor_work_areas():
     """Enumerate connected monitor work areas, including negative coordinates."""
     try:
-        import ctypes
         from ctypes import wintypes as w
-        class MONITORINFO(ctypes.Structure):
-            _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT),
-                        ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
         user = ctypes.windll.user32
-        user.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(MONITORINFO)]
+        user.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(_MonitorInfo)]
         areas = []
         callback_type = ctypes.WINFUNCTYPE(w.BOOL, w.HANDLE, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
         @callback_type
         def collect(handle, dc, rect, data):
-            info = MONITORINFO()
+            info = _MonitorInfo()
             info.cbSize = ctypes.sizeof(info)
             if user.GetMonitorInfoW(handle, ctypes.byref(info)):
                 r = info.rcWork
@@ -2892,17 +2899,10 @@ def is_session_alive(d):
 def read_memory_percent():
     """Read system-wide physical RAM usage with Windows' native API."""
     try:
-        import ctypes
-        class MEMORYSTATUSEX(ctypes.Structure):
-            _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
-                        ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
-                        ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
-                        ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
-                        ("ullAvailExtendedVirtual", ctypes.c_uint64)]
-        status = MEMORYSTATUSEX()
+        status = _MemoryStatusEx()
         status.dwLength = ctypes.sizeof(status)
         query = ctypes.windll.kernel32.GlobalMemoryStatusEx
-        query.argtypes = [ctypes.POINTER(MEMORYSTATUSEX)]
+        query.argtypes = [ctypes.POINTER(_MemoryStatusEx)]
         query.restype = ctypes.c_int
         if query(ctypes.byref(status)) and 0 <= status.dwMemoryLoad <= 100:
             return int(status.dwMemoryLoad)

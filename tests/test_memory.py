@@ -29,3 +29,20 @@ def test_native_memory_read_and_api_failure():
         assert light.read_memory_percent() is None
     with patch.object(ctypes.windll.kernel32, "GlobalMemoryStatusEx", side_effect=OSError("unavailable")):
         assert light.read_memory_percent() is None
+
+
+def test_repeated_native_queries_reuse_pointer_types(tmp_path):
+    kernel, ntdll, user = ctypes.windll.kernel32, ctypes.windll.ntdll, ctypes.windll.user32
+    queries = (
+        (light.read_memory_percent, kernel.GlobalMemoryStatusEx, 0),
+        (lambda: light._codex_session_owners({}), ntdll.NtQueryInformationFile, 1),
+        (light.monitor_work_areas, user.GetMonitorInfoW, 1),
+        (light._claude_procs, kernel.GetProcessTimes, 1),
+    )
+
+    with patch.object(light, "CODEX_LOCKS_DIR", str(tmp_path)):
+        for query, api, index in queries:
+            query()
+            pointer_type = api.argtypes[index]
+            query()
+            assert api.argtypes[index] is pointer_type, api.__name__
