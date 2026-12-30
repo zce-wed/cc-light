@@ -2887,8 +2887,12 @@ def is_process_alive(pid):
 
 
 def is_session_alive(d):
-    """会话是否仍开着。有 termpid 时以终端进程为准 —— 关了那个终端 tab 就算结束,
-    即便宿主窗口(Trae 主窗口)还在;无 termpid 则看窗口(hwnd 活或按项目名找到当前窗口)。"""
+    """会话是否仍开着。有 agentpid(claude 自身 PID) 时以它为准 —— claude 被强杀/崩溃未触发
+    SessionEnd 时,即使父进程(node server.js 或终端 tab)仍活着也能立刻归档;无 agentpid 的
+    旧会话保持原逻辑:有 termpid 看终端进程,否则看窗口(hwnd 活或按项目名找到当前窗口)。"""
+    ap = d.get("agentpid")
+    if ap:
+        return is_process_alive(ap)
     tp = d.get("termpid")
     if tp:
         return is_process_alive(tp)
@@ -3470,8 +3474,10 @@ def _run_gui():
                         pass
                 continue
             if now - d.get("ts", 0) > thr:
+                ap = d.get("agentpid")
                 tp = d.get("termpid")
-                if tp and is_process_alive(tp):
+                alive = is_process_alive(ap) if ap else bool(tp and is_process_alive(tp))
+                if alive:
                     try:
                         d["ts"] = now
                         _write_session_file(sid, d)

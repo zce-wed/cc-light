@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-// 一次 powershell 同时刷新 hwnd + termpid(hook 每次工具调用都触发,合并避免两次进程启动)。
+// 一次 powershell 同时刷新 hwnd + termpid + agentpid(hook 每次工具调用都触发,合并避免多次进程启动)。
 // 关键:hwnd/termpid 必须在窗口/终端重建后自动刷新 —— 旧实现 `old.hwnd || get()` 是旧值优先,
 // 一旦首次记下就永不更新,窗口重建后留下死 hwnd,点击跳转失效。这里用"新值优先 + 存活守卫"。
 // 实现挪到 hook_meta.ps1(PS5.1 读 ps1 要 BOM),逻辑升级:
@@ -17,7 +17,7 @@ const { execFileSync } = require('child_process');
 function getMeta(prevHwnd, prevPid, name) {
     // ProjectManager 后台隐藏任务(CC_LIGHT_BG=1):无终端窗口,直接置 0 ——
     // termpid 会误指到父进程(3001 后端 node)导致点击误聚焦它的宿主窗口
-    if (process.env.CC_LIGHT_BG === "1") return { hwnd: 0, termpid: 0 };
+    if (process.env.CC_LIGHT_BG === "1") return { hwnd: 0, termpid: 0, agentpid: 0 };
     try {
         const out = execFileSync('powershell',
             ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'hook_meta.ps1')],
@@ -27,9 +27,9 @@ function getMeta(prevHwnd, prevPid, name) {
                   PREV_TPID: String(prevPid || 0),
                   NAME: String(name || '') }) });
         const parts = String(out).trim().split(/\s+/);
-        const h = parseInt(parts[0], 10), t = parseInt(parts[1], 10);
-        return { hwnd: (isNaN(h) ? 0 : h), termpid: (isNaN(t) ? 0 : t) };
-    } catch (e) { return { hwnd: 0, termpid: 0 }; }
+        const h = parseInt(parts[0], 10), t = parseInt(parts[1], 10), a = parseInt(parts[2], 10);
+        return { hwnd: (isNaN(h) ? 0 : h), termpid: (isNaN(t) ? 0 : t), agentpid: (isNaN(a) ? 0 : a) };
+    } catch (e) { return { hwnd: 0, termpid: 0, agentpid: 0 }; }
 }
 
 const DIR = __dirname;
@@ -104,7 +104,16 @@ const BG = process.env.CC_LIGHT_BG === "1";
 if (action === 'sub_start') {
     const old = readSession(sid) || {};
     const meta = getMeta(old.hwnd, old.termpid, name);
-    writeSession(sid, { state: 'yellow', msg: '', ts: now, name: name, subs: (old.subs || 0) + 1, hwnd: BG ? 0 : (meta.hwnd || old.hwnd || 0), termpid: BG ? 0 : (meta.termpid || old.termpid || 0) });
+    writeSession(sid, {
+        state: 'yellow',
+        msg: '',
+        ts: now,
+        name: name,
+        subs: (old.subs || 0) + 1,
+        hwnd: BG ? 0 : (meta.hwnd || old.hwnd || 0),
+        termpid: BG ? 0 : (meta.termpid || old.termpid || 0),
+        agentpid: BG ? 0 : (meta.agentpid || old.agentpid || 0),
+    });
     process.exit(0);
 }
 // subagent stop: subs-1, do NOT change state (the main agent may spawn another subagent)
@@ -126,7 +135,7 @@ if (action === 'green') {
 const old = readSession(sid);
 // SOFT(工具心跳)跳过 getMeta:hwnd/termpid 沿用旧值,避免 Claude 每个工具都起 powershell 拖慢响应
 const meta = SOFT
-    ? { hwnd: (old && old.hwnd) || 0, termpid: (old && old.termpid) || 0 }
+    ? { hwnd: (old && old.hwnd) || 0, termpid: (old && old.termpid) || 0, agentpid: (old && old.agentpid) || 0 }
     : getMeta(old && old.hwnd, old && old.termpid, name);
 writeSession(sid, {
     state: action,
@@ -136,4 +145,5 @@ writeSession(sid, {
     subs: (old && old.subs) || 0,
     hwnd: BG ? 0 : (meta.hwnd || (old && old.hwnd) || 0),
     termpid: BG ? 0 : (meta.termpid || (old && old.termpid) || 0),
+    agentpid: BG ? 0 : (meta.agentpid || (old && old.agentpid) || 0),
 });

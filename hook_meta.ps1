@@ -1,4 +1,4 @@
-﻿# cc-light hook 元数据定位:输出一行 "hwnd<TAB>termpid"。环境变量 PREV_HWND/PREV_TPID/NAME。
+﻿# cc-light hook 元数据定位:输出一行 "hwnd<TAB>termpid<TAB>agentpid"。环境变量 PREV_HWND/PREV_TPID/NAME。
 # 定位规则(按优先级):
 #  0. 控制台精确映射:本会话 shell 所属的 PseudoConsoleWindow(ConPTY)的 owner 即终端窗口。
 #     WT 多窗口共用一个进程,这是唯一能区分窗口的依据;命中则直接采用(并自愈旧错值)。
@@ -139,18 +139,20 @@ if (-not $hwnd) {
     }
 }
 
-# ---- termpid ----
+# ---- termpid / agentpid ----
 $tpid = [int64]0
+$agentpid = [int64]0
 $prevT = [int64]$env:PREV_TPID
 if ($prevT -and ($chain -contains [int]$prevT)) { $tpid = $prevT }
-if (-not $tpid) {
-    foreach ($cp in $chain) {
-        $proc2 = Get-Process -Id $cp
-        if ($proc2 -and $proc2.Name -match "claude") {
+foreach ($cp in $chain) {
+    $proc2 = Get-Process -Id $cp
+    if ($proc2 -and $proc2.Name -match "claude") {
+        $agentpid = [int64]$cp
+        if (-not $tpid) {
             $pr2 = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $cp)
             if ($pr2) { $tpid = [int64]$pr2.ParentProcessId }
-            break
         }
+        break
     }
 }
-[Console]::Write($hwnd.ToString() + "`t" + $tpid.ToString())
+[Console]::Write($hwnd.ToString() + "`t" + $tpid.ToString() + "`t" + $agentpid.ToString())
